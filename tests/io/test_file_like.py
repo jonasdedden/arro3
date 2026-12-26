@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import os
 import threading
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from arro3.io import (
     infer_csv_schema,
@@ -44,6 +47,7 @@ FORMATS: dict[str, tuple[Callable, Callable]] = {
     "ipc_stream": (write_ipc_stream, read_ipc_stream),
     "parquet": (write_parquet, read_parquet),
 }
+NO_COMPRESSION = {"ipc": {"compression": None}, "ipc_stream": {"compression": None}}
 SEQUENTIAL = ["csv", "ndjson", "ipc_stream"]
 
 
@@ -142,6 +146,18 @@ def test_text_file(fmt: str):
         write(TABLE, io.StringIO())
 
 
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_write_error(fmt: str):
+    """An error is raised even if it only occurs when the last chunk is written."""
+
+    class Full(io.BytesIO):
+        def write(self, _: Any) -> int:
+            raise OSError("disk full")
+
+    with pytest.raises(Exception, match="disk full"):
+        FORMATS[fmt][0](TABLE.slice(0, 1), Full())
+
+
 def test_infer_schema():
     assert infer_csv_schema(io.BytesIO(written("csv")), has_header=True).names == [
         "a",
@@ -156,3 +172,131 @@ def test_write_json():
     file = io.BytesIO()
     write_json(TABLE, file)
     assert file.getvalue().endswith(b"}]")
+
+
+@pytest.mark.parametrize("compression", [None, "lz4", "zstd"])
+def test_read_ipc_dictionaries(compression: str | None):
+    table = TABLE.set_column(1, "b", TABLE["b"].dictionary_encode())
+    options = pa.ipc.IpcWriteOptions(compression=compression)
+    for new, read in [
+        (pa.ipc.new_file, read_ipc),
+        (pa.ipc.new_stream, read_ipc_stream),
+    ]:
+        file = io.BytesIO()
+        with new(file, table.schema, options=options) as writer:
+            writer.write_table(table, max_chunksize=30_000)
+        file.seek(0)
+        assert pa.table(read(file)) == table
+
+
+def test_read_ipc_stream_replaced_dictionary():
+    schema = pa.schema({"a": pa.dictionary(pa.int32(), pa.string())})
+    batches = [
+        pa.record_batch([pa.array(values).dictionary_encode()], schema=schema)
+        for values in (["a", "b"], ["c"], ["d", "a", "d"])
+    ]
+    file = io.BytesIO()
+    with pa.ipc.new_stream(file, schema) as writer:
+        for batch in batches:
+            writer.write_batch(batch)
+    file.seek(0)
+    assert [pa.record_batch(batch) for batch in read_ipc_stream(file)] == batches
+
+
+def test_read_ipc_stream_stops_at_its_end():
+    """Whatever follows the stream is left in the file."""
+    file = io.BytesIO(written("ipc_stream") * 2 + b"rest")
+    assert pa.table(read_ipc_stream(file)) == TABLE
+    assert pa.table(read_ipc_stream(file)) == TABLE
+    assert file.read() == b"rest"
+
+
+@pytest.mark.parametrize("fmt", ["ipc", "ipc_stream", "parquet"])
+@pytest.mark.parametrize("string_type", [pa.string(), pa.string_view()])
+def test_reused_buffer(fmt: str, string_type: pa.DataType):
+    """Overwriting a buffer does not change, or even break, what was read from it."""
+    if fmt == "parquet" and string_type == pa.string_view():
+        write = partial(pq.write_table, compression="none", use_dictionary=False)
+    else:
+        write = partial(FORMATS[fmt][0], **NO_COMPRESSION.get(fmt, {}))
+    tables = [
+        pa.table({"a": pa.array([f"{char} is longer than 12 bytes"] * 9, string_type)})
+        for char in "xy"
+    ]
+    messages = []
+    for table in tables:
+        file = io.BytesIO()
+        write(table, file)
+        messages.append(file.getvalue())
+
+    buffer = bytearray(max(map(len, messages)))
+    read = []
+    for message in messages:
+        view = memoryview(buffer)[: len(message)]
+        view[:] = message
+        read.append(pa.table(FORMATS[fmt][1](view)))
+    buffer[:] = b"\xff" * len(buffer)
+    for table, expected in zip(read, tables):
+        table.validate(full=True)
+        assert table == expected
+
+
+@pytest.mark.parametrize("fmt", ["ipc", "ipc_stream"])
+def test_read_ipc_does_not_copy_bytes(fmt: str):
+    file = io.BytesIO()
+    FORMATS[fmt][0](TABLE, file, compression=None)
+    data = file.getvalue()
+    table = pa.table(FORMATS[fmt][1](data))
+    start = pa.py_buffer(data).address
+    values = table["a"].chunk(0).buffers()[1]
+    assert start <= values.address < start + len(data)
+
+
+@pytest.mark.parametrize("fmt", ["ipc", "parquet"])
+def test_seek_error(fmt: str):
+    """A failing seek raises an `Exception` rather than a `PanicException`."""
+
+    class Unseekable(io.BytesIO):
+        def seek(self, *_: Any) -> int:
+            raise OSError("cannot seek")
+
+    with pytest.raises(Exception, match="cannot seek"):
+        FORMATS[fmt][1](Unseekable(written(fmt)))
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_small_batches_are_collected(fmt: str):
+    """Small batches don't each cause a write or a flush of the file."""
+
+    class Counting(io.BytesIO):
+        writes = flushes = 0
+
+        def write(self, data: Any) -> int:
+            self.writes += 1
+            return super().write(data)
+
+        def flush(self) -> None:
+            self.flushes += 1
+            super().flush()
+
+    file = Counting()
+    batches = TABLE.slice(0, 10_000).to_batches(max_chunksize=100)
+    FORMATS[fmt][0](pa.Table.from_batches(batches), file)
+    assert file.writes <= 2
+    assert file.flushes == 1
+    assert pa.table(FORMATS[fmt][1](file.getvalue())) == TABLE.slice(0, 10_000)
+
+
+def test_write_csv_gzip():
+    file = io.BytesIO()
+    with gzip.GzipFile(fileobj=file, mode="wb") as compressed:
+        write_csv(TABLE, compressed)
+    assert gzip.decompress(file.getvalue()) == written("csv")
+
+
+@pytest.mark.parametrize("fmt", ["ipc", "ipc_stream"])
+def test_read_ipc_truncated(fmt: str):
+    data = written(fmt)
+    for end in [0, 5, 100, len(data) // 2, len(data) - 20]:
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            pa.table(FORMATS[fmt][1](io.BytesIO(data[:end])))

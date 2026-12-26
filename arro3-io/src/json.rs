@@ -1,14 +1,15 @@
-use std::io::BufReader;
+use std::io::Write;
 
 use arrow_json::writer::{JsonArray, LineDelimited};
 use arrow_json::{ReaderBuilder, WriterBuilder};
+use arrow_schema::ArrowError;
 use pyo3::prelude::*;
 use pyo3_arrow::error::PyArrowResult;
 use pyo3_arrow::export::{Arro3RecordBatchReader, Arro3Schema};
 use pyo3_arrow::input::AnyRecordBatch;
 use pyo3_arrow::{PyRecordBatchReader, PySchema};
 
-use crate::utils::{FileWriter, SequentialReader};
+use crate::utils::{ChunkedReader, FileWriter, SequentialReader};
 
 /// Infer a JSON file's schema
 #[pyfunction]
@@ -21,7 +22,7 @@ pub fn infer_json_schema(
     file: SequentialReader,
     max_records: Option<usize>,
 ) -> PyArrowResult<Arro3Schema> {
-    let buf_file = BufReader::new(file);
+    let buf_file = ChunkedReader::new(file);
     let (schema, _records_read) = arrow_json::reader::infer_json_schema(buf_file, max_records)?;
     Ok(schema.into())
 }
@@ -45,7 +46,7 @@ pub fn read_json(
         builder = builder.with_batch_size(batch_size);
     }
 
-    let buf_file = BufReader::new(file);
+    let buf_file = ChunkedReader::new(file);
     let reader = builder.build(buf_file)?;
     Ok(PyRecordBatchReader::new(Box::new(reader)).into())
 }
@@ -70,11 +71,12 @@ pub fn write_json(
         builder = builder.with_explicit_nulls(explicit_nulls);
     }
 
-    let mut writer = builder.build::<_, JsonArray>(file);
+    let mut writer = builder.build::<_, JsonArray>(file.buffered());
     for batch in data.into_reader()? {
         writer.write(&batch?)?;
     }
     writer.finish()?;
+    writer.into_inner().flush().map_err(ArrowError::from)?;
     Ok(())
 }
 
@@ -98,10 +100,11 @@ pub fn write_ndjson(
         builder = builder.with_explicit_nulls(explicit_nulls);
     }
 
-    let mut writer = builder.build::<_, LineDelimited>(file);
+    let mut writer = builder.build::<_, LineDelimited>(file.buffered());
     for batch in data.into_reader()? {
         writer.write(&batch?)?;
     }
     writer.finish()?;
+    writer.into_inner().flush().map_err(ArrowError::from)?;
     Ok(())
 }

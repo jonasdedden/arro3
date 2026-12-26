@@ -1,14 +1,15 @@
-use std::io::BufReader;
+use std::io::Write;
 
 use arrow_csv::reader::Format;
 use arrow_csv::{ReaderBuilder, WriterBuilder};
+use arrow_schema::ArrowError;
 use pyo3::prelude::*;
 use pyo3_arrow::error::PyArrowResult;
 use pyo3_arrow::export::{Arro3RecordBatchReader, Arro3Schema};
 use pyo3_arrow::input::AnyRecordBatch;
 use pyo3_arrow::{PyRecordBatchReader, PySchema};
 
-use crate::utils::{FileWriter, SequentialReader};
+use crate::utils::{ChunkedReader, FileWriter, SequentialReader, WithoutFlush};
 
 /// Infer a CSV file's schema
 #[pyfunction]
@@ -55,7 +56,7 @@ pub fn infer_csv_schema(
         format = format.with_comment(comment as u8);
     }
 
-    let buf_file = BufReader::new(file);
+    let buf_file = ChunkedReader::new(file);
     let (schema, _records_read) = format.infer_schema(buf_file, max_records)?;
     Ok(schema.into())
 }
@@ -110,7 +111,7 @@ pub fn read_csv(
         builder = builder.with_comment(comment as u8);
     }
 
-    let reader = builder.build(file)?;
+    let reader = builder.build_buffered(ChunkedReader::new(file))?;
     Ok(PyRecordBatchReader::new(Box::new(reader)).into())
 }
 
@@ -179,9 +180,12 @@ pub fn write_csv(
         builder = builder.with_null(null);
     }
 
-    let mut writer = builder.build(file);
+    let mut file = file.buffered();
+    let mut writer = builder.build(WithoutFlush(&mut file));
     for batch in data.into_reader()? {
         writer.write(&batch?)?;
     }
+    drop(writer);
+    file.flush().map_err(ArrowError::from)?;
     Ok(())
 }

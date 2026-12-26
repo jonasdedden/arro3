@@ -7,6 +7,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, Encoding};
+use parquet::errors::ParquetError;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
@@ -30,6 +31,8 @@ pub fn read_parquet(
     file: RandomAccessReader,
     batch_size: Option<usize>,
 ) -> Arro3IoResult<Arro3RecordBatchReader> {
+    // Raise an error here if there is one, as the Parquet reader's `Length::len` can only panic.
+    file.try_len().map_err(ParquetError::from)?;
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
 
     if let Some(batch_size) = batch_size {
@@ -276,7 +279,8 @@ pub(crate) fn write_parquet(
     let writer_options = ArrowWriterOptions::new()
         .with_properties(props.build())
         .with_skip_arrow_metadata(skip_arrow_metadata);
-    let mut writer = ArrowWriter::try_new_with_options(file, reader.schema(), writer_options)?;
+    let mut writer =
+        ArrowWriter::try_new_with_options(file.buffered(), reader.schema(), writer_options)?;
     for batch in reader {
         writer.write(&batch?)?;
     }
