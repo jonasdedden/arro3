@@ -1,4 +1,4 @@
-use std::io::{BufReader, BufWriter};
+use std::io::BufWriter;
 
 use arrow_ipc::reader::{FileReaderBuilder, StreamReader};
 use arrow_ipc::writer::IpcWriteOptions;
@@ -9,20 +9,20 @@ use pyo3_arrow::export::Arro3RecordBatchReader;
 use pyo3_arrow::input::AnyRecordBatch;
 use pyo3_arrow::PyRecordBatchReader;
 
-use crate::utils::{FileReader, FileWriter};
+use crate::utils::{FileWriter, RandomAccessReader, SequentialReader};
 
 /// Read an Arrow IPC file to an Arrow RecordBatchReader
 #[pyfunction]
-pub fn read_ipc(file: FileReader) -> PyArrowResult<Arro3RecordBatchReader> {
+pub fn read_ipc(file: RandomAccessReader) -> PyArrowResult<Arro3RecordBatchReader> {
     let builder = FileReaderBuilder::new();
-    let buf_file = BufReader::new(file);
-    let reader = builder.build(buf_file)?;
+    // Not in a `BufReader`, as that would not pass `read_exact` on. Almost all reads are large.
+    let reader = builder.build(file)?;
     Ok(PyRecordBatchReader::new(Box::new(reader)).into())
 }
 
 /// Read an Arrow IPC Stream file to an Arrow RecordBatchReader
 #[pyfunction]
-pub fn read_ipc_stream(file: FileReader) -> PyArrowResult<Arro3RecordBatchReader> {
+pub fn read_ipc_stream(file: SequentialReader) -> PyArrowResult<Arro3RecordBatchReader> {
     let reader = StreamReader::try_new(file, None)?;
     Ok(PyRecordBatchReader::new(Box::new(reader)).into())
 }

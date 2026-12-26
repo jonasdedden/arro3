@@ -136,7 +136,7 @@ arro3 depends on pyo3-arrow and pyo3-object_store. pyo3-object_store itself depe
     Where this `rev` is the current `main`.
 
 2. Update pyo3 version in `pyo3-arrow/Cargo.toml`. Open a PR and release a new version of `pyo3-arrow`. Note that `pyo3-arrow` also depends on `numpy`, so we need to wait for a new release there, but that should be pretty fast.
-3. Ensure `pyo3-async-runtimes` and `pyo3-file` have releases for latest `pyo3`.
+3. Ensure `pyo3-async-runtimes` and `pyo3-io` have releases for latest `pyo3`.
 4. Update `pyo3-object-store` to depend on the new `pyo3-arrow` version. Open a PR and release a new version of `pyo3-object-store`.
 5. Finally, update `arro3/Cargo.toml` to depend on the new `pyo3-arrow` and `pyo3-object-store` versions, and update pyo3 version. Open a PR and release a new version of `arro3`.
 

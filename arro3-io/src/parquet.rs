@@ -22,12 +22,12 @@ use pyo3_arrow::PyRecordBatchReader;
 use pyo3_object_store::PyObjectStore;
 
 use crate::error::Arro3IoResult;
-use crate::utils::{FileReader, FileWriter};
+use crate::utils::{FileWriter, RandomAccessReader};
 
 #[pyfunction]
 #[pyo3(signature = (file, *, batch_size=None))]
 pub fn read_parquet(
-    file: FileReader,
+    file: RandomAccessReader,
     batch_size: Option<usize>,
 ) -> Arro3IoResult<Arro3RecordBatchReader> {
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)?;

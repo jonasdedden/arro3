@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use parquet::file::reader::{ChunkReader, Length};
-use pyo3_file::PyFileLikeObject;
+use pyo3_io::{PyBinaryIO, PyBinaryWrite};
 
 use pyo3::prelude::*;
 use pyo3_bytes::PyBytes;
@@ -9,15 +9,23 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 /// Represents a path `File`, a file-like object `FileLike`, or an in-memory `Buffer`
+///
+/// `SEEK` is whether the file-like object must support random access.
 #[derive(Debug)]
-pub enum FileReader {
+pub enum FileReader<const SEEK: bool> {
     File(File),
-    FileLike(PyFileLikeObject),
+    FileLike(PyBinaryIO<true, false, SEEK, false>),
     /// Any Python object supporting the buffer protocol, referenced without copying.
     Buffer(Cursor<Bytes>),
 }
 
-impl FileReader {
+/// Input for formats that are read from front to back, so pipes and sockets work too.
+pub type SequentialReader = FileReader<false>;
+
+/// Input for formats that need random access.
+pub type RandomAccessReader = FileReader<true>;
+
+impl RandomAccessReader {
     fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             Self::File(f) => Ok(Self::File(f.try_clone()?)),
@@ -28,7 +36,7 @@ impl FileReader {
     }
 }
 
-impl<'py> FromPyObject<'_, 'py> for FileReader {
+impl<'py, const SEEK: bool> FromPyObject<'_, 'py> for FileReader<SEEK> {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'_, 'py, PyAny>) -> Result<Self, Self::Error> {
@@ -39,18 +47,12 @@ impl<'py> FromPyObject<'_, 'py> for FileReader {
         } else if let Ok(buffer) = obj.extract::<PyBytes>() {
             Ok(Self::Buffer(Cursor::new(buffer.into_inner())))
         } else {
-            Ok(Self::FileLike(PyFileLikeObject::py_with_requirements(
-                obj.as_any().clone(),
-                true,
-                false,
-                true,
-                false,
-            )?))
+            Ok(Self::FileLike(obj.extract()?))
         }
     }
 }
 
-impl Read for FileReader {
+impl<const SEEK: bool> Read for FileReader<SEEK> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::File(f) => f.read(buf),
@@ -58,9 +60,26 @@ impl Read for FileReader {
             Self::Buffer(c) => c.read(buf),
         }
     }
+
+    // `pyo3-io` has its own, faster implementations of these.
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::File(f) => f.read_exact(buf),
+            Self::FileLike(f) => f.read_exact(buf),
+            Self::Buffer(c) => c.read_exact(buf),
+        }
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        match self {
+            Self::File(f) => f.read_to_end(buf),
+            Self::FileLike(f) => f.read_to_end(buf),
+            Self::Buffer(c) => c.read_to_end(buf),
+        }
+    }
 }
 
-impl Seek for FileReader {
+impl Seek for RandomAccessReader {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         match self {
             Self::File(f) => f.seek(pos),
@@ -70,7 +89,7 @@ impl Seek for FileReader {
     }
 }
 
-impl Length for FileReader {
+impl Length for RandomAccessReader {
     fn len(&self) -> u64 {
         match self {
             Self::File(f) => f.len(),
@@ -92,8 +111,8 @@ impl Length for FileReader {
     }
 }
 
-impl ChunkReader for FileReader {
-    type T = BufReader<FileReader>;
+impl ChunkReader for RandomAccessReader {
+    type T = BufReader<RandomAccessReader>;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
         let mut reader = self.try_clone()?;
@@ -119,9 +138,20 @@ impl ChunkReader for FileReader {
             return Ok(data.slice(start..end));
         }
 
-        let mut buffer = Vec::with_capacity(length);
         let mut reader = self.try_clone()?;
         reader.seek(SeekFrom::Start(start))?;
+
+        if let Self::FileLike(f) = &reader {
+            // Keep the `bytes` that Python returns instead of copying them.
+            let bytes = Python::attach(|py| {
+                let bytes = f.bind(py).read_bytes_exact(length)?;
+                Ok::<_, PyErr>(bytes.extract::<PyBytes>()?.into_inner())
+            })
+            .map_err(std::io::Error::from)?;
+            return Ok(bytes);
+        }
+
+        let mut buffer = Vec::with_capacity(length);
         let read = reader.take(length as _).read_to_end(&mut buffer)?;
 
         if read != length {
@@ -137,7 +167,7 @@ impl ChunkReader for FileReader {
 #[derive(Debug)]
 pub enum FileWriter {
     File(File),
-    FileLike(PyFileLikeObject),
+    FileLike(PyBinaryWrite),
 }
 
 impl<'py> FromPyObject<'_, 'py> for FileWriter {
@@ -149,13 +179,7 @@ impl<'py> FromPyObject<'_, 'py> for FileWriter {
         } else if let Ok(path) = obj.extract::<String>() {
             Ok(Self::File(File::create(path)?))
         } else {
-            Ok(Self::FileLike(PyFileLikeObject::py_with_requirements(
-                obj.as_any().clone(),
-                false,
-                true,
-                true,
-                false,
-            )?))
+            Ok(Self::FileLike(obj.extract()?))
         }
     }
 }
@@ -172,15 +196,6 @@ impl Write for FileWriter {
         match self {
             Self::File(f) => f.flush(),
             Self::FileLike(f) => f.flush(),
-        }
-    }
-}
-
-impl Seek for FileWriter {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        match self {
-            Self::File(f) => f.seek(pos),
-            Self::FileLike(f) => f.seek(pos),
         }
     }
 }
